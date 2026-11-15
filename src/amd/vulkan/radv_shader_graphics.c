@@ -9,6 +9,16 @@
  */
 
 #include "radv_shader_graphics.h"
+#include "ac_xclipse_log.h"
+#include "util/detect_os.h"
+
+#if DETECT_OS_ANDROID
+#include <android/log.h>
+/* Diagnostics here go to the Android log: Eden captures nothing from stderr. */
+#define RADV_EXT_LOG(...) AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_EXT", __VA_ARGS__)
+#else
+#define RADV_EXT_LOG(...) fprintf(stderr, __VA_ARGS__)
+#endif
 #include "nir/nir.h"
 #include "nir/nir_xfb_info.h"
 #include "nir/radv_nir.h"
@@ -144,7 +154,7 @@ radv_lower_ngg(const struct radv_compiler_info *compiler_info, struct radv_shade
    options.vs_output_param_offset = info->outinfo.vs_output_param_offset;
    options.has_param_exports = info->outinfo.param_exports || info->outinfo.prim_param_exports;
    options.can_cull = info->has_ngg_culling;
-   options.disable_streamout = compiler_info->ac->gfx_level < GFX11;
+   options.disable_streamout = compiler_info->ac->gfx_level < GFX11 && !compiler_info->hw.gfx11_ngg;
    options.has_xfb_prim_query = info->has_xfb_query;
    options.has_gs_primitives_query = compiler_info->ac->gfx_level < GFX11;
    options.force_vrs = info->force_vrs_per_vertex;
@@ -1423,7 +1433,7 @@ radv_fill_shader_info_ngg(const struct radv_compiler_info *compiler_info, struct
       stages[MESA_SHADER_MESH].info.is_ngg = true;
    }
 
-   if (compiler_info->ac->gfx_level >= GFX11) {
+   if (compiler_info->ac->gfx_level >= GFX11 || compiler_info->hw.gfx11_ngg) {
       if (stages[MESA_SHADER_GEOMETRY].nir)
          stages[MESA_SHADER_GEOMETRY].info.is_ngg = true;
    } else {
@@ -1934,6 +1944,70 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
 
    if (stages[MESA_SHADER_VERTEX].nir && !gfx_state->vs.has_prolog)
       NIR_PASS(_, stages[MESA_SHADER_VERTEX].nir, radv_nir_optimize_vs_inputs_to_const, gfx_state);
+
+   /* VK_NV_geometry_shader_passthrough is lowered in radv_shader_spirv_to_nir(), before
+    * nir_split_per_member_structs().
+    */
+   /* VK_NV_viewport_array2: gl_ViewportMask[] -> gl_ViewportIndex. Must run before the swizzle pass,
+    * which selects the per-viewport swizzle from the gl_ViewportIndex store.
+    */
+   radv_foreach_stage (i, active_nir_stages) {
+      if (!radv_is_last_vgt_stage(&stages[i]))
+         continue;
+
+      bool multi_bit = false;
+      bool lowered = false;
+      NIR_PASS(lowered, stages[i].nir, radv_nir_lower_viewport_mask, &multi_bit);
+
+      /* Log once per process whether the title uses gl_ViewportMask. */
+      if (lowered) {
+         static bool announced = false;
+         if (!announced) {
+            announced = true;
+            RADV_EXT_LOG("VK_NV_viewport_array2: this title writes gl_ViewportMask; lowering it "
+                         "(first use, in %s)",
+                         _mesa_shader_stage_to_string(i));
+         }
+      }
+
+      if (multi_bit) {
+         static bool warned = false;
+         if (!warned) {
+            warned = true;
+            RADV_EXT_LOG("VK_NV_viewport_array2: gl_ViewportMask with more than one bit set in %s; "
+                         "broadcasting to several viewports is not implemented, rendering to the "
+                         "lowest set viewport only",
+                         _mesa_shader_stage_to_string(i));
+         }
+      }
+      break;
+   }
+
+   /* VK_NV_viewport_swizzle has to be lowered while shader outputs are still
+    * derefs, so it runs before radv_nir_lower_io() below. Only the stage that
+    * actually feeds the rasterizer matters.
+    */
+   if (gfx_state->vp.swizzle_count) {
+      radv_foreach_stage (i, active_nir_stages) {
+         if (!radv_is_last_vgt_stage(&stages[i]))
+            continue;
+
+         bool incomplete = false;
+         NIR_PASS(_, stages[i].nir, radv_nir_lower_viewport_swizzle, gfx_state->vp.swizzles,
+                  gfx_state->vp.swizzle_count, &incomplete);
+
+         if (incomplete) {
+            static bool warned = false;
+            if (!warned) {
+               warned = true;
+               RADV_EXT_LOG("VK_NV_viewport_swizzle: COULD NOT RESOLVE the viewport index in %s -- "
+                            "falling back to viewport 0's swizzle. Geometry selecting a non-zero "
+                            "viewport is being swizzled WRONG", _mesa_shader_stage_to_string(i));
+            }
+         }
+         break;
+      }
+   }
 
    radv_foreach_stage (i, active_nir_stages) {
       int64_t stage_start = os_time_get_nano();

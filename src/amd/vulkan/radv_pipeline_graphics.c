@@ -9,11 +9,15 @@
  */
 
 #include "meta/radv_meta.h"
+#include "ac_xclipse_log.h"
 #include "nir/nir.h"
 #include "nir/nir_serialize.h"
+#include "nir/radv_nir.h"
 #include "tools/radv_rmv.h"
 #include "util/mesa-blake3.h"
 #include "util/os_time.h"
+#include "vk_xclipse_perf.h"
+#include "util/u_xclipse_prof.h"
 #include "radv_device.h"
 #include "radv_entrypoints.h"
 #include "radv_formats.h"
@@ -442,9 +446,9 @@ radv_pipeline_init_vertex_input_state(const struct radv_device *device, struct r
    struct radv_dynamic_state *dynamic = &pipeline->dynamic_state;
 
    if (vs->info.vs.use_per_attribute_vb_descs) {
-      const enum amd_gfx_level gfx_level = pdev->info.gfx_level;
       const bool alpha_adjust = pdev->info.compiler_info.has_vtx_format_alpha_adjust_bug;
-      const struct ac_vtx_format_info *vtx_info_table = ac_get_vtx_format_info_table(gfx_level, alpha_adjust);
+      const struct ac_vtx_format_info *vtx_info_table =
+         ac_get_vtx_format_info_table(pdev->info.desc_gfx_level, alpha_adjust);
 
       dynamic->vertex_input.bindings_match_attrib = true;
 
@@ -961,7 +965,8 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
          }
 
          const struct ac_vtx_format_info *vtx_info = ac_get_vtx_format_info(
-            compiler_info->ac->gfx_level, compiler_info->ac->has_vtx_format_alpha_adjust_bug, format);
+            compiler_info->ac->desc_gfx_level, compiler_info->ac->has_vtx_format_alpha_adjust_bug,
+            format);
          unsigned attrib_align = vtx_info->chan_byte_size ? vtx_info->chan_byte_size : vtx_info->element_size;
 
          /* If offset is misaligned, then the buffer offset must be too. Just skip updating
@@ -1057,6 +1062,16 @@ radv_generate_graphics_state_key(const struct radv_compiler_info *compiler_info,
 
       key.rs.rasterizer_discard = !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE) &&
                                   state->rs->rasterizer_discard_enable;
+   }
+
+   /* VK_NV_viewport_swizzle. The identity swizzle is the same as not having the
+    * extension at all, so don't put it in the key -- that would needlessly split
+    * the pipeline cache for apps that chain the struct and leave it default.
+    */
+   if (state->vp && state->vp->swizzle_count &&
+       !radv_nir_viewport_swizzle_is_identity(state->vp->swizzles, state->vp->swizzle_count)) {
+      key.vp.swizzle_count = state->vp->swizzle_count;
+      memcpy(key.vp.swizzles, state->vp->swizzles, sizeof(key.vp.swizzles));
    }
 
    key.dynamic_rasterization_samples = BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
@@ -1896,6 +1911,12 @@ radv_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache, ui
    VkResult result = VK_SUCCESS;
    unsigned i = 0;
 
+   /* Perf accounting, off by default (vk_xclipse_perf.h): pipeline creation on the render thread
+    * is a frame stall. */
+   const bool xperf = vk_xclipse_perf_enabled();
+   const bool xprof = u_xclipse_prof_active();
+   const uint64_t xperf_t0 = xperf || xprof ? os_time_get_nano() : 0;
+
    for (; i < count; i++) {
       const VkPipelineCreateFlagBits2 create_flags = vk_graphics_pipeline_create_flags(&pCreateInfos[i]);
       VkResult r;
@@ -1915,6 +1936,25 @@ radv_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache, ui
 
    for (; i < count; ++i)
       pPipelines[i] = VK_NULL_HANDLE;
+
+   if (xprof)
+      u_xclipse_prof_pipeline(os_time_get_nano() - xperf_t0, count,
+                              count && (vk_graphics_pipeline_create_flags(&pCreateInfos[0]) &
+                                        VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
+
+   if (xperf) {
+      /* Count pipelines with a geometry stage (does toggling an extension change GS fallback use?). */
+      uint32_t gs_count = 0;
+      for (uint32_t p = 0; p < count; p++) {
+         for (uint32_t st = 0; st < pCreateInfos[p].stageCount; st++) {
+            if (pCreateInfos[p].pStages[st].stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
+               gs_count++;
+               break;
+            }
+         }
+      }
+      vk_xclipse_perf_pipeline(os_time_get_nano() - xperf_t0, count, gs_count);
+   }
 
    return result;
 }
